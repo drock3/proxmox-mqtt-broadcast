@@ -32,7 +32,8 @@ ReadWritePaths=/opt/proxmox-mqtt
 
 # Allow smartctl, zpool, pvesm, lspci, lsblk, nvidia-smi
 # CAP_SYS_ADMIN needed for NVMe SMART via smartctl (ioctl admin commands)
-CapabilityBoundingSet=CAP_SYS_RAWIO CAP_SYS_ADMIN
+# CAP_SYS_PTRACE needed to read privileged LXC filesystems via /proc/<pid>/root
+CapabilityBoundingSet=CAP_SYS_RAWIO CAP_SYS_ADMIN CAP_SYS_PTRACE
 
 [Install]
 WantedBy=multi-user.target

@@ -2,7 +2,10 @@
 
 import json
 import logging
+import os
+import queue
 import re
+import subprocess
 import time
 
 import paho.mqtt.client as mqtt
@@ -51,6 +54,19 @@ class MQTTBridge:
         else:
             self.guests = []
 
+        self.lxc_power = cfg.get("lxc_power", [])
+        if not isinstance(self.lxc_power, list) or any(
+            type(vmid) is not int or vmid < 100 for vmid in self.lxc_power
+        ):
+            raise ValueError("lxc_power must be a list of integer container IDs >= 100")
+        if self.lxc_power and (not self.en_guests or os.geteuid() != 0):
+            raise ValueError("lxc_power requires guest monitoring and a root bridge service")
+        self._power_topics = {
+            f"{self.prefix}/{self.node_name}/lxc/{vmid}/power/set": vmid
+            for vmid in self.lxc_power
+        }
+        self._power_commands: queue.Queue[tuple[int, str]] = queue.Queue(maxsize=16)
+
         # Resolve ZFS pools
         if self.en_zfs:
             if "zfs_pools" in cfg:
@@ -68,6 +84,9 @@ class MQTTBridge:
         self._published_topics: set[str] = set()
         self._pending_topics: set[str] = set()
         self._rediscover_topic = f"{self.prefix}/{self.node_name}/rediscover"
+        self._discovery_sweep_topic = f"{self.disc_prefix}/+/+/config"
+        self._guest_uid = re.compile(rf"^pve_{re.escape(self.node_name)}_(lxc|qemu)_(\d+)_")
+        self._guest_mounts: dict[tuple[str, int], list[str]] = {}
         self._cached_storage: list[dict] = []
 
         # Cache pvesm at startup (queries ZFS pools which wakes drives)
@@ -154,6 +173,9 @@ class MQTTBridge:
         self._publish_discovery()
         self.client.publish(self.avail_topic, "online", qos=1, retain=True)
         self.client.subscribe(self._rediscover_topic, qos=1)
+        self.client.subscribe(self._discovery_sweep_topic, qos=1)
+        for topic in self._power_topics:
+            self.client.subscribe(topic, qos=1)
 
     def _on_message(
         self,
@@ -164,6 +186,81 @@ class MQTTBridge:
         if msg.topic == self._rediscover_topic:
             LOG.info("Rediscover requested via MQTT")
             self._rediscover()
+        elif msg.topic.startswith(self.disc_prefix + "/") and msg.topic.endswith("/config"):
+            self._sweep_removed_guest(msg)
+        elif msg.topic in self._power_topics:
+            vmid = self._power_topics[msg.topic]
+            if msg.retain or msg.payload not in (b"ON", b"OFF"):
+                LOG.warning("Rejected retained or invalid power command for LXC %d", vmid)
+                self._power_result(vmid, False, "Retained or invalid command; use non-retained ON/OFF")
+                return
+            try:
+                self._power_commands.put_nowait((vmid, msg.payload.decode("ascii")))
+            except queue.Full:
+                LOG.error("LXC power command queue is full")
+                self._power_result(vmid, False, "Command queue is full")
+
+    def _sweep_removed_guest(self, msg: mqtt.MQTTMessage) -> None:
+        """Clear retained discovery left by guests that no longer exist.
+
+        Topics published by this run are tracked in memory, but retained
+        configs from earlier runs are only visible when the broker replays them.
+        """
+        if not msg.retain or not msg.payload:
+            return
+        match = self._guest_uid.match(msg.topic.split("/")[-2])
+        if not match:
+            return
+        guest = (match[1], int(match[2]))
+        if guest not in {(g["type"], g["vmid"]) for g in self.guests}:
+            LOG.info("Removing discovery for deleted guest %s %d: %s", *guest, msg.topic)
+            self.client.publish(msg.topic, "", qos=1, retain=True)
+
+    def _power_result(self, vmid: int, success: bool, error: str | None = None) -> None:
+        self.client.publish(
+            f"{self.prefix}/{self.node_name}/lxc/{vmid}/power/result",
+            json.dumps({"success": success, "error": error}),
+            qos=1,
+            retain=False,
+        )
+
+    def process_commands(self) -> None:
+        """Run one queued power action outside the MQTT network thread."""
+        try:
+            vmid, payload = self._power_commands.get_nowait()
+        except queue.Empty:
+            return
+        action = "start" if payload == "ON" else "shutdown"
+        expected = "running" if payload == "ON" else "stopped"
+        try:
+            if not any(g["type"] == "lxc" and g["vmid"] == vmid for g in self.guests):
+                raise RuntimeError(f"LXC {vmid} is not a monitored guest")
+            data = self.collector.guest_status("lxc", vmid)
+            if not data or data.get("status") not in ("running", "stopped"):
+                raise RuntimeError(f"Cannot determine LXC {vmid} status")
+            if data["status"] != expected:
+                unit = f"proxmox-mqtt-lxc-{action}@{vmid}.service"
+                LOG.info("LXC %d: requesting %s", vmid, action)
+                subprocess.run(
+                    ["/usr/bin/systemctl", "start", unit],
+                    check=True, capture_output=True, text=True, timeout=100,
+                )
+                data = self.collector.guest_status("lxc", vmid)
+            if not data or data.get("status") != expected:
+                raise RuntimeError(f"LXC {vmid} did not reach {expected}")
+            self.client.publish(
+                f"{self.prefix}/{self.node_name}/lxc/{vmid}/state",
+                json.dumps(data), qos=1,
+            )
+        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            error = str(exc)
+            if isinstance(exc, subprocess.CalledProcessError):
+                error = exc.stderr.strip() or error
+            LOG.error("LXC %d %s failed: %s", vmid, action, error)
+            self._power_result(vmid, False, error)
+        else:
+            LOG.info("LXC %d power command complete: %s", vmid, expected)
+            self._power_result(vmid, True)
 
     def _on_disconnect(
         self,
@@ -206,6 +303,15 @@ class MQTTBridge:
         }
 
     @staticmethod
+    def _slug(text: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+
+    def _guest_entity_id(self, component: str, guest: dict, label: str) -> str:
+        """Stable HA entity ID: <component>.<guest name>_<vmid>_<entity name>."""
+        name = re.sub(rf"\s*\({guest['vmid']}\)$", "", guest["name"])
+        return f"{component}.{self._slug(name)}_{guest['vmid']}_{self._slug(label)}"
+
+    @staticmethod
     def _safe_mount(mount: str) -> str:
         """Convert a mount point path to a safe topic/UID component."""
         if mount == "/":
@@ -223,6 +329,7 @@ class MQTTBridge:
         unit: str | None = None,
         icon: str | None = None,
         state_class: str | None = "measurement",
+        entity_id: str | None = None,
     ) -> None:
         """Publish a single HA MQTT sensor discovery config."""
         payload: dict = {
@@ -239,6 +346,8 @@ class MQTTBridge:
             payload["icon"] = icon
         if state_class:
             payload["state_class"] = state_class
+        if entity_id:
+            payload["default_entity_id"] = entity_id
         topic = f"{self.disc_prefix}/sensor/{uid}/config"
         self._pending_topics.add(topic)
         self.client.publish(topic, json.dumps(payload), qos=1, retain=True)
@@ -331,20 +440,60 @@ class MQTTBridge:
                 g_st = f"{self.prefix}/{n}/{gtype}/{vmid}/state"
                 g_dev = self._device(f"{gtype}_{vmid}", gname, gtype.upper())
                 uid = f"pve_{n}_{gtype}_{vmid}"
-                self._sensor(f"{uid}_status",   "Status",       g_st, "{{ value_json.status }}",       g_dev, icon="mdi:server", state_class=None)
-                self._sensor(f"{uid}_cpu",       "CPU Usage",    g_st, "{{ value_json.cpu }}",          g_dev, unit="%",  icon="mdi:cpu-64-bit")
-                self._sensor(f"{uid}_mem_used",  "Memory Used",  g_st, "{{ value_json.mem_used_gb }}",  g_dev, unit="GB", icon="mdi:memory")
-                self._sensor(f"{uid}_mem_pct",   "Memory Usage", g_st, "{{ value_json.mem_used_pct }}", g_dev, unit="%",  icon="mdi:memory")
 
-                # Filesystem mount points
-                for fs in self.collector.guest_filesystems(gtype, vmid):
-                    safe = self._safe_mount(fs["mountpoint"])
+                def guest_sensor(suffix: str, label: str, topic: str, template: str, **kwargs) -> None:
+                    self._sensor(
+                        f"{uid}_{suffix}", label, topic, template, g_dev,
+                        entity_id=self._guest_entity_id("sensor", g, label), **kwargs,
+                    )
+
+                guest_sensor("status",   "Status",       g_st, "{{ value_json.status }}",       icon="mdi:server", state_class=None)
+                guest_sensor("cpu",      "CPU Usage",    g_st, "{{ value_json.cpu }}",          unit="%",  icon="mdi:cpu-64-bit")
+                guest_sensor("mem_used", "Memory Used",  g_st, "{{ value_json.mem_used_gb }}",  unit="GB", icon="mdi:memory")
+                guest_sensor("mem_pct",  "Memory Usage", g_st, "{{ value_json.mem_used_pct }}", unit="%",  icon="mdi:memory")
+                guest_sensor("net_in",   "Network In",   g_st, "{{ value_json.net_in_mb_sec }}",  unit="MB/s", icon="mdi:download-network")
+                guest_sensor("net_out",  "Network Out",  g_st, "{{ value_json.net_out_mb_sec }}", unit="MB/s", icon="mdi:upload-network")
+
+                if gtype == "lxc":
+                    power_topic = f"{self.disc_prefix}/switch/{uid}_power/config"
+                    if vmid in self.lxc_power:
+                        self._pending_topics.add(power_topic)
+                        self.client.publish(
+                            power_topic,
+                            json.dumps({
+                                "name": "Power",
+                                "unique_id": f"{uid}_power",
+                                "command_topic": f"{self.prefix}/{n}/lxc/{vmid}/power/set",
+                                "state_topic": g_st,
+                                "value_template": "{{ value_json.status }}",
+                                "payload_on": "ON",
+                                "payload_off": "OFF",
+                                "state_on": "running",
+                                "state_off": "stopped",
+                                "optimistic": False,
+                                "retain": False,
+                                "availability_topic": self.avail_topic,
+                                "device": g_dev,
+                                "default_entity_id": self._guest_entity_id("switch", g, "Power"),
+                                "icon": "mdi:power",
+                            }),
+                            qos=1, retain=True,
+                        )
+                    else:
+                        self.client.publish(power_topic, "", qos=1, retain=True)
+
+                # Filesystem mount points; keep the last known set while a guest
+                # is stopped so its disk entities are not removed.
+                mounts = [fs["mountpoint"] for fs in self.collector.guest_filesystems(gtype, vmid)]
+                if mounts:
+                    self._guest_mounts[(gtype, vmid)] = mounts
+                for mount in self._guest_mounts.get((gtype, vmid), []):
+                    safe = self._safe_mount(mount)
                     fs_st = f"{self.prefix}/{n}/{gtype}/{vmid}/fs/{safe}/state"
-                    fs_uid = f"{uid}_fs_{safe}"
-                    self._sensor(f"{fs_uid}_used_pct", f"Disk Usage {fs['mountpoint']}", fs_st, "{{ value_json.used_pct }}", g_dev, unit="%", icon="mdi:harddisk")
-                    self._sensor(f"{fs_uid}_total",    f"Disk Total {fs['mountpoint']}", fs_st, "{{ value_json.total_gb }}", g_dev, unit="GB", icon="mdi:harddisk")
-                    self._sensor(f"{fs_uid}_used",     f"Disk Used {fs['mountpoint']}",  fs_st, "{{ value_json.used_gb }}",  g_dev, unit="GB", icon="mdi:harddisk")
-                    self._sensor(f"{fs_uid}_avail",    f"Disk Free {fs['mountpoint']}",  fs_st, "{{ value_json.available_gb }}", g_dev, unit="GB", icon="mdi:harddisk")
+                    guest_sensor(f"fs_{safe}_used_pct", f"Disk Usage {mount}", fs_st, "{{ value_json.used_pct }}", unit="%", icon="mdi:harddisk")
+                    guest_sensor(f"fs_{safe}_total",    f"Disk Total {mount}", fs_st, "{{ value_json.total_gb }}", unit="GB", icon="mdi:harddisk")
+                    guest_sensor(f"fs_{safe}_used",     f"Disk Used {mount}",  fs_st, "{{ value_json.used_gb }}",  unit="GB", icon="mdi:harddisk")
+                    guest_sensor(f"fs_{safe}_avail",    f"Disk Free {mount}",  fs_st, "{{ value_json.available_gb }}", unit="GB", icon="mdi:harddisk")
 
         # --- ZFS pools ---
         if self.en_zfs:

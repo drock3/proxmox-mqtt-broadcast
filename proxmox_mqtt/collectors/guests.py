@@ -8,11 +8,12 @@ import subprocess
 import time
 from pathlib import Path
 
-from ..config import BYTES_TO_GB, CGROUP_ROOT_PATH
+from ..config import BYTES_TO_GB, BYTES_TO_MB, CGROUP_ROOT_PATH
 
 LOG = logging.getLogger(__name__)
 
 CGROUP_ROOT = Path(CGROUP_ROOT_PATH)
+NET_ROOT = Path("/sys/class/net")
 
 
 class GuestCollector:
@@ -22,6 +23,7 @@ class GuestCollector:
         self.node = node
         self._cgroup_v2 = (CGROUP_ROOT / "cgroup.controllers").exists()
         self._prev_cpu: dict[tuple, tuple] = {}
+        self._prev_net: dict[tuple, tuple] = {}
 
     # --- Discovery -----------------------------------------------------
 
@@ -83,6 +85,47 @@ class GuestCollector:
 
     def status(self, guest_type: str, vmid: int) -> dict | None:
         """Return status dict for a guest, or None if not found."""
+        data = self._status(guest_type, vmid)
+        if data is not None:
+            data.update(self._net_rates(guest_type, vmid, data["status"] == "running"))
+        return data
+
+    def _net_rates(self, guest_type: str, vmid: int, running: bool) -> dict:
+        """Guest network throughput (MB/s) from its host-side veth/tap interfaces.
+
+        Host-side counters are mirrored: bytes the host transmits on the
+        interface are bytes the guest receives.
+        """
+        key = (guest_type, vmid)
+        prefix = "veth" if guest_type == "lxc" else "tap"
+        rx = tx = 0
+        found = False
+        for iface in NET_ROOT.glob(f"{prefix}{vmid}i*"):
+            if not re.fullmatch(rf"{prefix}{vmid}i\d+", iface.name):
+                continue
+            try:
+                rx += int((iface / "statistics/tx_bytes").read_text())
+                tx += int((iface / "statistics/rx_bytes").read_text())
+                found = True
+            except (OSError, ValueError):
+                continue
+        now = time.monotonic()
+        prev = self._prev_net.pop(key, None)
+        rates = {"net_in_mb_sec": 0.0, "net_out_mb_sec": 0.0}
+        if not running or not found:
+            return rates
+        self._prev_net[key] = (now, rx, tx)
+        if prev is None:
+            return rates
+        dt = now - prev[0]
+        if dt <= 0 or rx < prev[1] or tx < prev[2]:
+            return rates
+        return {
+            "net_in_mb_sec": round((rx - prev[1]) / dt * BYTES_TO_MB, 2),
+            "net_out_mb_sec": round((tx - prev[2]) / dt * BYTES_TO_MB, 2),
+        }
+
+    def _status(self, guest_type: str, vmid: int) -> dict | None:
         # Prefer pvesh — returns the same values as the Proxmox UI
         pvesh = self._pvesh_status(guest_type, vmid)
         if pvesh is not None:
@@ -281,7 +324,7 @@ class GuestCollector:
         prev_usage, prev_time = prev
         dt_us = (now - prev_time) / 1_000
         du = usage_usec - prev_usage
-        if dt_us <= 0:
+        if dt_us <= 0 or du < 0:
             return 0.0
         cores = self._guest_cores(guest_type, vmid)
         return round(du / dt_us / cores * 100, 1)
@@ -515,7 +558,7 @@ class GuestCollector:
         prev_usage, prev_time = prev
         dt_us = (now - prev_time) / 1_000  # ns -> us
         du = usage_usec - prev_usage
-        if dt_us <= 0:
+        if dt_us <= 0 or du < 0:
             return 0.0
 
         cores = self._guest_cores(guest_type, vmid)
@@ -606,6 +649,8 @@ class GuestCollector:
             "devpts", "mqueue", "hugetlbfs", "debugfs", "tracefs",
             "securityfs", "pstore", "bpf", "configfs", "fusectl",
             "nsfs", "squashfs", "autofs", "fuse.lxcfs", "efivarfs",
+            # Docker container layers inside guests; hashed paths change on recreate.
+            "overlay",
         })
 
         skip_mount_prefixes = ("/sys/", "/proc/", "/dev/")

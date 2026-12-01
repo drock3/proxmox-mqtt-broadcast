@@ -98,6 +98,8 @@ chown -R root:"$SERVICE_USER" "$INSTALL_DIR"
 chmod -R g+rX "$INSTALL_DIR"
 
 cp "$SCRIPT_DIR/proxmox-mqtt.service" /etc/systemd/system/
+cp "$SCRIPT_DIR/proxmox-mqtt-lxc-start@.service" /etc/systemd/system/
+cp "$SCRIPT_DIR/proxmox-mqtt-lxc-shutdown@.service" /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable proxmox-mqtt
 

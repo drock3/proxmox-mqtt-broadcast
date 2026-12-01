@@ -1,0 +1,7 @@
+[Unit]
+Description=Gracefully shut down MQTT-controlled Proxmox LXC %i
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/pct shutdown %i --timeout 60 --forceStop 0
+TimeoutStartSec=75

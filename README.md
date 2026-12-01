@@ -9,8 +9,8 @@ A lightweight bridge that runs directly on a Proxmox VE host and publishes node,
 | **Node** | CPU %, memory used/total (GB), memory %, swap used/total (GB), swap %, uptime (hours), load average (1/5/15 min), CPU frequency (MHz) |
 | **Temperatures** | CPU / board thermal zones (°C) |
 | **Fan Speeds** | RPM per fan from hwmon |
-| **QEMU VMs** | Status, CPU %, memory used (GB), memory % |
-| **LXC Containers** | Status, CPU %, memory used (GB), memory % |
+| **QEMU VMs** | Status, CPU %, memory used (GB), memory %, network in/out (MB/s) |
+| **LXC Containers** | Status, CPU %, memory used (GB), memory %, network in/out (MB/s) |
 | **Network Interfaces** | RX / TX bytes per second (physical, bridge, and bond interfaces) |
 | **Disk I/O** | Read / write bytes per second per block device |
 | **Physical Disks** | Temperature (°C), SMART health, standby state, model, serial, size |
@@ -246,6 +246,19 @@ Once the Proxmox service connects and publishes discovery messages, entities sho
 
 No manual YAML configuration is needed on the HA side.
 
+### Guest entity consistency
+
+Every VM and container gets the same entities: Status, CPU Usage, Memory
+Used, Memory Usage, Network In/Out (MB/s, from the guest's perspective,
+measured on its host-side veth/tap interfaces), plus Disk Usage/Total/Used/Free per mount point
+(LXC via the host, QEMU via the guest agent). Docker layer mounts inside
+guests are ignored. Disk entities of a stopped guest are kept from the last
+time it ran. Opt-in extras: **Power** for `lxc_power` containers.
+
+Entity IDs are suggested to HA as `<guest name>_<vmid>_<entity name>`
+(e.g. `sensor.plex_102_cpu_usage`). HA only applies this when an entity is
+first created; rename older entities in HA to match.
+
 ### 4. Rediscover New Guests
 
 When you create a new VM or container on Proxmox, you can trigger re-discovery without restarting the service:
@@ -253,7 +266,58 @@ When you create a new VM or container on Proxmox, you can trigger re-discovery w
 - In Home Assistant, find the **Rediscover** button entity under the Proxmox node device and press it.
 - Or publish any message to the MQTT topic `proxmox/<node>/rediscover`.
 
-### 5. Build a Dashboard
+### 5. Optional: LXC Power Control
+
+Power control is disabled by default. To expose a **Power** switch on the
+Steam Headless container's existing MQTT device, add this to
+`/etc/proxmox-mqtt/config.yaml` and restart the bridge:
+
+```yaml
+lxc_power:
+  - 106
+```
+
+Only listed, monitored LXC containers can be controlled. Keep `enabled.guests`
+enabled and, if you specify `guests`, include these containers there.
+The bridge must run as root; the existing monitoring sandbox can stay enabled.
+Re-run the installer to install the two `proxmox-mqtt-lxc-*@.service` templates.
+For manual installations, copy both templates into `/etc/systemd/system/`
+and run `systemctl daemon-reload`. Do not enable the templates at boot.
+
+**ON** starts the container. **OFF** requests a graceful shutdown with a
+60-second timeout and no forced stop. The switch reflects observed guest state,
+not the requested state. Repeating an already-satisfied command is harmless.
+Commands run serially outside the MQTT network thread; allow an in-progress
+poll to finish before a command runs.
+
+For direct MQTT control, publish non-retained `ON` or `OFF` to
+`proxmox/<node>/lxc/106/power/set`. Results are published as
+`{"success": true, "error": null}` (or `false` with an error) on
+`proxmox/<node>/lxc/106/power/result`. Retained and invalid commands are rejected.
+Failures are also logged to `journalctl -u proxmox-mqtt`; action details are in
+`journalctl -u proxmox-mqtt-lxc-start@106` or
+`journalctl -u proxmox-mqtt-lxc-shutdown@106`.
+
+Treat MQTT write access as power-control permission: restrict broker ACLs to
+trusted clients and use TLS on untrusted networks.
+
+#### Steam Headless idle shutdown (this host)
+
+Idle detection lives entirely in Home Assistant, using bridge entities and
+native helpers (Settings > Devices & services > Helpers):
+
+| Threshold helper | Source | On (busy) when |
+|---|---|---|
+| Steam Headless v2 106 streaming | `sensor.gpu_nvidia_rtx_a1000_encoder_usage` | above 0.5 % (Sunshine uses NVENC; a threshold of exactly 0 never clears) |
+| Steam Headless v2 106 CPU busy | `sensor.steam_headless_v2_106_cpu_usage` | above 30 % (idle is about 20 %) |
+| Steam Headless v2 106 downloading | `sensor.steam_headless_v2_106_network_in` | above 0.5 MB/s |
+
+A binary sensor group, **Steam Headless v2 106 busy**, is on when any of them
+is on. `steam-headless-ha.yaml` turns the power switch off once that group
+has been `off` for 20 minutes. Unknown or unavailable readings reset the
+countdown. Paused or queued downloads that move no data do not keep it awake.
+
+### 6. Build a Dashboard
 
 All sensors are standard HA entities. Add them to any dashboard using cards like:
 
@@ -274,9 +338,10 @@ sensor.pve_mynode_cpu_freq
 sensor.pve_mynode_temp_x86_pkg_temp
 sensor.pve_mynode_fan_cpu_fan1
 
-# Guests
-sensor.pve_mynode_qemu_100_status
-sensor.pve_mynode_lxc_101_cpu
+# Guests (pattern: <guest name>_<vmid>_<metric>, fixed at discovery)
+sensor.haos_100_status
+sensor.plex_101_cpu_usage
+switch.plex_101_power          # only for lxc_power containers
 
 # Network
 sensor.pve_mynode_net_eno1_rx
@@ -301,9 +366,9 @@ sensor.pve_mynode_gpu_pci_0000_00_02_0_clock_mhz
 sensor.pve_mynode_gpu_nvidia_0_utilization_pct
 sensor.pve_mynode_gpu_nvidia_0_temperature_c
 
-# Guest Filesystems
-sensor.pve_mynode_qemu_100_fs_root_used_pct
-sensor.pve_mynode_lxc_101_fs_root_total
+# Guest Filesystems (root mount has no suffix)
+sensor.haos_100_disk_usage
+sensor.plex_101_disk_total_data_media
 
 # Pending Updates
 sensor.pve_mynode_updates_available
@@ -322,8 +387,8 @@ All topics are published under `{topic_prefix}/{node}/`:
 | `proxmox/{node}/state` | `{"cpu": 12.3, "mem_used_gb": 8.5, "mem_total_gb": 32.0, "mem_used_pct": 26.6, "swap_used_gb": 0.5, "swap_total_gb": 8.0, "swap_used_pct": 6.3, "uptime": 123.45, "load_1m": 0.5, "load_5m": 0.3, "load_15m": 0.2, "cpu_freq_mhz": 3200}` |
 | `proxmox/{node}/temperatures/state` | `{"x86_pkg_temp": 45.0, "acpitz": 27.8}` |
 | `proxmox/{node}/fans/state` | `{"cpu_fan1": 1200, "sys_fan1": 800}` |
-| `proxmox/{node}/qemu/{vmid}/state` | `{"status": "running", "cpu": 5.1, "mem_used_gb": 2.0, "mem_used_pct": 50.0}` |
-| `proxmox/{node}/lxc/{vmid}/state` | `{"status": "running", "cpu": 1.2, "mem_used_gb": 0.5, "mem_used_pct": 25.0}` |
+| `proxmox/{node}/qemu/{vmid}/state` | `{"status": "running", "cpu": 5.1, "mem_used_gb": 2.0, "mem_used_pct": 50.0, "net_in_mb_sec": 0.12, "net_out_mb_sec": 0.03}` |
+| `proxmox/{node}/lxc/{vmid}/state` | `{"status": "running", "cpu": 1.2, "mem_used_gb": 0.5, "mem_used_pct": 25.0, "net_in_mb_sec": 0.12, "net_out_mb_sec": 0.03}` |
 | `proxmox/{node}/net/{iface}/state` | `{"rx_mb_sec": 0.98, "tx_mb_sec": 0.49}` |
 | `proxmox/{node}/diskio/{dev}/state` | `{"read_mb_sec": 1.95, "write_mb_sec": 0.98}` |
 | `proxmox/{node}/disk/{dev}/state` | `{"temperature": 35.0, "health": "PASSED", "standby": "off", "model": "WDC WD40EFRX", "serial": "WD-ABC123", "size": "3.6T"}` |
@@ -343,7 +408,7 @@ All topics are published under `{topic_prefix}/{node}/`:
 | No entities in HA | Check that the MQTT integration is active and the `discovery_prefix` in `config.yaml` matches HA's setting (default `homeassistant`). |
 | Service won't start | Run `journalctl -u proxmox-mqtt -e` and check for config/connection errors. |
 | CPU always shows 0% | The first poll primes the baseline delta — values appear after the second poll cycle. Same applies to network throughput and disk I/O. |
-| Stale / missing guests | Press the **Rediscover** button in HA or restart the service. Also re-discovers new disks and network interfaces. |
+| Stale / missing guests | Press the **Rediscover** button in HA or restart the service. Also re-discovers new disks and network interfaces. Entities of deleted guests are removed automatically on bridge start. |
 | MQTT auth errors | Verify `username`/`password` in `config.yaml` match the broker credentials. |
 | Disk temp shows unknown | The disk is in standby/sleep. This is intentional — querying SMART would spin it up. It will update when the disk wakes. |
 | No temperature sensors | Ensure `lm-sensors` / thermal zone modules are loaded. For disk temps, the `drivetemp` kernel module helps (`modprobe drivetemp`). |
@@ -356,6 +421,8 @@ All topics are published under `{topic_prefix}/{node}/`:
 ```bash
 systemctl disable --now proxmox-mqtt
 rm /etc/systemd/system/proxmox-mqtt.service
+rm /etc/systemd/system/proxmox-mqtt-lxc-start@.service
+rm /etc/systemd/system/proxmox-mqtt-lxc-shutdown@.service
 systemctl daemon-reload
 rm -rf /opt/proxmox-mqtt /etc/proxmox-mqtt
 userdel proxmox-mqtt 2>/dev/null || true

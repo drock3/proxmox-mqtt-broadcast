@@ -47,6 +47,7 @@ def main() -> None:
         bridge.poll_and_publish()
         deadline = time.monotonic() + interval
         while running and time.monotonic() < deadline:
+            bridge.process_commands()
             time.sleep(1)
 
     bridge.disconnect()

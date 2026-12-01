@@ -17,6 +17,12 @@ mqtt:
 
 poll_interval: 60                   # seconds between poll cycles
 
+# Opt-in LXC power switches (empty/omitted means monitoring only).
+# Requires a root bridge service and the supplied LXC systemd templates.
+# OFF requests graceful shutdown; it never force-stops the container.
+# lxc_power:
+#   - 106
+
 # Enable / disable metric categories (all default to true).
 # enabled:
 #   guests: true                   # QEMU VMs and LXC containers

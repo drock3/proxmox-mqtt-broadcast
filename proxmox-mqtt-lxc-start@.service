@@ -1,0 +1,7 @@
+[Unit]
+Description=Start MQTT-controlled Proxmox LXC %i
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/pct start %i
+TimeoutStartSec=90

@@ -1,0 +1,20 @@
+# Paste into a new automation's YAML editor in Home Assistant.
+# Requires the "Steam Headless v2 106 busy" helpers described in README.md.
+id: steam_headless_shutdown_when_idle
+alias: Steam Headless - shut down after 20 minutes idle
+description: No streaming, low CPU, and no downloads for 20 minutes.
+mode: single
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.steam_headless_v2_106_busy
+    to: "off"
+    for:
+      minutes: 20
+conditions:
+  - condition: state
+    entity_id: switch.steam_headless_v2_106_power
+    state: "on"
+actions:
+  - action: switch.turn_off
+    target:
+      entity_id: switch.steam_headless_v2_106_power
