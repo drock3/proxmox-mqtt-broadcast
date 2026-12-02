@@ -49,6 +49,28 @@ class GuestNetworkRateTests(unittest.TestCase):
 
 
 class GuestCpuResetTests(unittest.TestCase):
+    def test_cpu_usage_normalized_by_guest_allocation(self):
+        cases = (
+            ("lxc", "hostname: unlimited\n", 14_000_000, 87.5),
+            ("lxc", "cores: 4\n", 2_000_000, 50.0),
+            ("qemu", "name: default\n", 500_000, 50.0),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            conf = Path(directory) / "106.conf"
+            for guest_type, config, usage, expected in cases:
+                with self.subTest(guest_type=guest_type, config=config):
+                    conf.write_text(config)
+                    collector = GuestCollector("pve")
+                    collector._cgroup_v2 = True
+                    with patch.object(GuestCollector, "_pve_conf_path", return_value=conf), \
+                            patch.object(collector, "_cg_cpu_usage_v2", side_effect=[0, usage]), \
+                            patch.object(guests.os, "cpu_count", return_value=16), \
+                            patch.object(guests.time, "monotonic_ns", side_effect=[0, 1_000_000_000]):
+                        collector._cg_cpu(guest_type, 106, Path("/unused"))
+                        self.assertEqual(
+                            collector._cg_cpu(guest_type, 106, Path("/unused")), expected
+                        )
+
     def test_cpu_counter_reset_reports_zero_not_negative(self):
         collector = GuestCollector("pve")
         collector._cgroup_v2 = True

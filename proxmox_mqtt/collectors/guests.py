@@ -587,15 +587,16 @@ class GuestCollector:
 
     @staticmethod
     def _guest_cores(guest_type: str, vmid: int) -> int:
-        """Read the configured core count for a guest from its PVE config."""
+        """Read configured cores; LXC without a core limit uses all host CPUs."""
         conf = GuestCollector._pve_conf_path(guest_type, vmid)
         try:
             for line in conf.read_text(encoding="utf-8").splitlines():
                 if line.startswith("cores:"):
                     return max(1, int(line.split(":")[1].strip()))
-        except (OSError, ValueError):
-            pass
-        return 1
+        except (OSError, ValueError) as exc:
+            LOG.warning("Cannot read CPU allocation from %s: %s", conf, exc)
+            return 1
+        return (os.cpu_count() or 1) if guest_type == "lxc" else 1
 
     @staticmethod
     def _pve_conf_path(guest_type: str, vmid: int) -> Path:

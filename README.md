@@ -22,6 +22,10 @@ A lightweight bridge that runs directly on a Proxmox VE host and publishes node,
 
 Guests, ZFS pools, storage, disks, GPUs, and network interfaces are **auto-discovered** by default. You can pin specific items in the config if you prefer.
 
+Guest CPU usage is a percentage of the allocated cores. In the cgroup fallback,
+an LXC container with no `cores` setting (unlimited) uses the host CPU count
+for normalization rather than being treated as a single-core container.
+
 > **Disk spinup protection:** Rotational disks (HDDs) are checked for standby/sleep state before querying SMART data. If a disk is sleeping, temperature and health report as `null` (shown as "unknown" in HA) and the standby sensor shows "on". All `smartctl` calls use `--nocheck standby` to guarantee no spinup.
 
 ---
