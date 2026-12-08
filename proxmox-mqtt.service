@@ -29,6 +29,8 @@ RestrictSUIDSGID=yes
 # Read-only access to paths the service needs
 ReadOnlyPaths=/proc /sys /etc/pve /run
 ReadWritePaths=/opt/proxmox-mqtt
+# LVM reporting commands need query locks even when only reading metadata.
+ReadWritePaths=-/run/lock/lvm
 
 # Allow smartctl, zpool, pvesm, lspci, lsblk, nvidia-smi
 # CAP_SYS_ADMIN needed for NVMe SMART via smartctl (ioctl admin commands)

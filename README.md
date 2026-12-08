@@ -22,6 +22,16 @@ A lightweight bridge that runs directly on a Proxmox VE host and publishes node,
 
 Guests, ZFS pools, storage, disks, GPUs, and network interfaces are **auto-discovered** by default. You can pin specific items in the config if you prefer.
 
+Storage sensors describe Proxmox storage targets, not whole physical drives.
+On a typical LVM install, `local` reports the host filesystem while `local-lvm`
+reports the separate VM/container thin pool. Use `local-lvm`'s Available sensor
+for space available to VM/container disks; free space in `local` is not
+automatically available to that pool.
+
+The systemd service permits writes to `/run/lock/lvm` for LVM query locks.
+Without that exception, its read-only filesystem restrictions can cause
+`local-lvm` to report inactive with zero capacity even when the pool is healthy.
+
 Guest CPU usage is a percentage of the allocated cores. In the cgroup fallback,
 an LXC container with no `cores` setting (unlimited) uses the host CPU count
 for normalization rather than being treated as a single-core container.
