@@ -1,5 +1,10 @@
 # Paste into a new automation's YAML editor in Home Assistant.
 # Requires the "Steam Headless v2 106 busy" helpers described in README.md.
+#
+# A state trigger only fires on a *change* to "off". If the container is
+# started while the busy group is already off and nobody ever uses it, there
+# is no change and that trigger never fires. The extra triggers below cover
+# that case (and HA restarts); the conditions decide whether to shut down.
 id: steam_headless_shutdown_when_idle
 alias: Steam Headless - shut down after 20 minutes idle
 description: No streaming, low CPU, and no downloads for 20 minutes.
@@ -10,10 +15,24 @@ triggers:
     to: "off"
     for:
       minutes: 20
+  - trigger: state
+    entity_id: switch.steam_headless_v2_106_power
+    to: "on"
+    for:
+      minutes: 20
+  - trigger: time_pattern
+    minutes: "/5"
 conditions:
   - condition: state
     entity_id: switch.steam_headless_v2_106_power
     state: "on"
+    for:
+      minutes: 20
+  - condition: state
+    entity_id: binary_sensor.steam_headless_v2_106_busy
+    state: "off"
+    for:
+      minutes: 20
 actions:
   - action: switch.turn_off
     target:

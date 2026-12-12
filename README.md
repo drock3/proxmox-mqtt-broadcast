@@ -328,8 +328,9 @@ native helpers (Settings > Devices & services > Helpers):
 
 A binary sensor group, **Steam Headless v2 106 busy**, is on when any of them
 is on. `steam-headless-ha.yaml` turns the power switch off once that group
-has been `off` for 20 minutes. Unknown or unavailable readings reset the
-countdown. Paused or queued downloads that move no data do not keep it awake.
+has been `off` for 20 minutes, including when the container is started and
+never used (it re-checks every 5 minutes). Unknown or unavailable readings
+reset the countdown. Paused or queued downloads that move no data do not keep it awake.
 
 ### 6. Build a Dashboard
 
