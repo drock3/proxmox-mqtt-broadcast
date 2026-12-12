@@ -54,6 +54,8 @@ class DiskCollector:
             if dtype != "disk":
                 continue
             dev = Path(name).name
+            if not DiskCollector._is_physical(dev):
+                continue
             rota = entry.get("rota", False)
             model = entry.get("model") or "Unknown"
             serial = entry.get("serial") or "Unknown"
@@ -89,6 +91,11 @@ class DiskCollector:
                 "standby": standby,
             })
         return disks
+
+    @staticmethod
+    def _is_physical(dev: str) -> bool:
+        """True for real drives. ZFS volumes (zd*) and zram have no device behind them."""
+        return Path(f"/sys/block/{dev}/device").exists()
 
     def refresh_status(self, disk: dict) -> dict:
         """Refresh volatile fields for a known disk.

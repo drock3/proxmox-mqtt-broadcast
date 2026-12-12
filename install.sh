@@ -12,7 +12,7 @@ _sed_escape() { printf '%s' "$1" | sed 's/[&|\\]/\\&/g'; }
 echo "=== proxmox-mqtt installer ==="
 
 # Ensure python3-venv is available (Proxmox minimal may not have it)
-if ! python3 -m venv --help &>/dev/null; then
+if ! python3 -c "import ensurepip" &>/dev/null; then
     echo "Installing python3-venv..."
     apt-get update -qq && apt-get install -y -qq python3-venv
 fi
