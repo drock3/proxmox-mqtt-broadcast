@@ -84,6 +84,7 @@ class MQTTBridge:
         self._published_topics: set[str] = set()
         self._pending_topics: set[str] = set()
         self._rediscover_topic = f"{self.prefix}/{self.node_name}/rediscover"
+        self._last_rediscover = float("-inf")  # monotonic time of last MQTT-triggered rediscover
         self._discovery_sweep_topic = f"{self.disc_prefix}/+/+/config"
         self._guest_uid = re.compile(rf"^pve_{re.escape(self.node_name)}_(lxc|qemu)_(\d+)_")
         self._guest_mounts: dict[tuple[str, int], list[str]] = {}
@@ -184,6 +185,11 @@ class MQTTBridge:
         msg: mqtt.MQTTMessage,
     ) -> None:
         if msg.topic == self._rediscover_topic:
+            # Anyone with broker access can publish here; cap the expensive rescan to once a minute.
+            if time.monotonic() - self._last_rediscover < 60:
+                LOG.warning("Rediscover request ignored (rate limited to once per 60s)")
+                return
+            self._last_rediscover = time.monotonic()
             LOG.info("Rediscover requested via MQTT")
             self._rediscover()
         elif msg.topic.startswith(self.disc_prefix + "/") and msg.topic.endswith("/config"):
