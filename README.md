@@ -68,10 +68,10 @@ bash install.sh
 The installer does the following:
 
 1. Installs `python3-venv` if missing.
-2. Creates a dedicated `proxmox-mqtt` system user (non-login, no home directory).
+2. Creates a `proxmox-mqtt` system user and group (non-login, no home directory). The group gets read access to the install and config; the service itself runs as root (see below).
 3. Copies the package to `/opt/proxmox-mqtt/` and creates a Python virtual environment there.
 4. Creates `/etc/proxmox-mqtt/config.yaml` from the example (only on first install), owned `root:proxmox-mqtt` with mode `640`.
-5. Installs and enables the `proxmox-mqtt` systemd service (runs as the `proxmox-mqtt` user with hardened sandbox settings).
+5. Installs and enables the `proxmox-mqtt` systemd service (runs as root, limited by a capability bounding set and a read-only sandbox).
 
 ### Configure
 
@@ -229,7 +229,31 @@ systemctl daemon-reload
 systemctl enable --now proxmox-mqtt
 ```
 
-> **Running as root:** If you need root for tools like `smartctl` or `zpool` and don't want to configure capabilities, comment out the `User=` and `Group=` lines in the service file.
+> **Running as root:** The shipped service file runs as root, because `smartctl`, `zpool`, privileged container filesystems and LXC power control need it. `CapabilityBoundingSet` and `ProtectSystem=strict` limit what it can do. To try the dedicated user instead, uncomment the `User=`, `Group=` and `SupplementaryGroups=` lines; some metrics and LXC power control will then not work.
+
+---
+
+## Renaming the Proxmox Node
+
+Entity unique IDs contain the node name, so a renamed or replaced host shows up in Home Assistant as a new set of entities. These tools move HA's references over. They run on the Proxmox host that runs the HAOS VM (default VMID 103, `--vmid` to change), from `/opt/proxmox-mqtt` with `venv/bin/python`.
+
+Order matters. If the old entities still exist when the new bridge first publishes, entities whose IDs don't contain the node name get an `_2` suffix.
+
+```bash
+# 1. With the new bridge NOT running yet: save the old entity IDs
+venv/bin/python -m proxmox_mqtt.tools.ha_snapshot --out /root/ha-pve-before.json
+
+# 2. Delete the old node's retained topics (add --dry-run to list them first)
+venv/bin/python -m proxmox_mqtt --purge-node oldnode /etc/proxmox-mqtt/config.yaml
+
+# 3. Start the bridge, then wait a minute for discovery and for HA to save its registry
+systemctl start proxmox-mqtt
+
+# 4. Review the plan, then run it again with --apply
+venv/bin/python -m proxmox_mqtt.tools.relink --snapshot /root/ha-pve-before.json --from oldnode --to newnode
+```
+
+`relink` rewrites `*.yaml`, `.storage/lovelace*` and `.storage/core.config_entries` in HA's config directory. `--apply` stops HA core, backs up each changed file as `<file>.relink-<timestamp>`, and starts core again. Referenced entities with no counterpart (removed guests, a different GPU) are listed and left alone; pair them with `--map old_entity_id=new_entity_id`. Renamed entities start with fresh history.
 
 ---
 

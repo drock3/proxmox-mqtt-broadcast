@@ -12,6 +12,7 @@ import paho.mqtt.client as mqtt
 
 from .collectors import LocalCollector
 from .config import KIB_TO_GB
+from .mqtt_client import make_client
 
 LOG = logging.getLogger(__name__)
 
@@ -126,29 +127,9 @@ class MQTTBridge:
             self.gpus = []
 
         # MQTT client setup
-        self.client = mqtt.Client(
-            mqtt.CallbackAPIVersion.VERSION2,
-            client_id=cfg["mqtt"].get("client_id", "proxmox-broadcast"),
+        self.client = make_client(
+            cfg["mqtt"], cfg["mqtt"].get("client_id", "proxmox-broadcast")
         )
-        if cfg["mqtt"].get("username"):
-            self.client.username_pw_set(
-                cfg["mqtt"]["username"],
-                cfg["mqtt"].get("password", ""),
-            )
-        tls_cfg = cfg["mqtt"].get("tls", {})
-        if tls_cfg.get("enabled"):
-            import ssl
-
-            self.client.tls_set(
-                ca_certs=tls_cfg.get("ca_certs"),
-                certfile=tls_cfg.get("certfile"),
-                keyfile=tls_cfg.get("keyfile"),
-                cert_reqs=ssl.CERT_NONE if tls_cfg.get("insecure") else ssl.CERT_REQUIRED,
-                tls_version=ssl.PROTOCOL_TLS_CLIENT,
-            )
-            if tls_cfg.get("insecure"):
-                self.client.tls_insecure_set(True)
-            LOG.info("MQTT TLS enabled")
         self.client.will_set(self.avail_topic, "offline", qos=1, retain=True)
         self.client.on_connect = self._on_connect
         self.client.on_disconnect = self._on_disconnect
