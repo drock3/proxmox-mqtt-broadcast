@@ -9,11 +9,16 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from .intel_xe import XeSampler
+
 LOG = logging.getLogger(__name__)
 
 
 class GpuCollector:
     """Discovers and collects stats for Intel, AMD, and NVIDIA GPUs."""
+
+    def __init__(self) -> None:
+        self._xe: dict[str, XeSampler] = {}
 
     @staticmethod
     def discover() -> list[dict]:
@@ -306,12 +311,12 @@ class GpuCollector:
 
     # --- Intel stats ---------------------------------------------------
 
-    @staticmethod
-    def _intel_stats(card: Path, driver: str) -> dict:
-        """Read Intel GPU stats from sysfs and intel_gpu_top.
+    def _intel_stats(self, card: Path, driver: str) -> dict:
+        """Read Intel GPU stats.
 
-        Sysfs provides clock frequencies; intel_gpu_top adds utilization,
-        RC6 residency, power draw, and per-engine busy percentages.
+        Sysfs provides clock frequencies. Utilization, RC6 residency, power
+        draw and per-engine usage come from intel_gpu_top on i915, and from
+        XeSampler on xe, which intel_gpu_top does not support.
         """
         stats: dict = {}
         if driver == "i915":
@@ -325,25 +330,29 @@ class GpuCollector:
                 except (OSError, ValueError):
                     pass
         elif driver == "xe":
-            for gt_dir in sorted((card / "device" / "tile0").glob("gt*")):
-                freq_dir = gt_dir / "freq0"
-                if not freq_dir.exists():
-                    continue
-                for attr, key in (
-                    ("cur_freq", "clock_mhz"),
-                    ("max_freq", "clock_max_mhz"),
-                    ("min_freq", "clock_min_mhz"),
-                ):
-                    try:
-                        stats[key] = float((freq_dir / attr).read_text(encoding="utf-8").strip())
-                    except (OSError, ValueError):
-                        pass
-                break  # first GT only
+            # Render (gt0) and media (gt1) clock independently: show the faster
+            # one, which is 0 while both sleep. The limits are the render GT's.
+            gts = sorted((card / "device" / "tile0").glob("gt*/freq0"))
+            for attr, key, dirs in (
+                ("act_freq", "clock_mhz", gts),
+                ("max_freq", "clock_max_mhz", gts[:1]),
+                ("min_freq", "clock_min_mhz", gts[:1]),
+            ):
+                try:
+                    stats[key] = max(
+                        float((d / attr).read_text(encoding="utf-8").strip()) for d in dirs
+                    )
+                except (OSError, ValueError):
+                    pass
 
-        # Merge live stats from intel_gpu_top (utilization, power, rc6, engines)
-        pci_slot = GpuCollector._pci_slot_for_card(card)
-        top_stats = GpuCollector._intel_gpu_top_stats(pci_slot)
-        stats.update(top_stats)
+        pci_slot = self._pci_slot_for_card(card)
+        if driver == "xe":
+            if pci_slot:
+                if pci_slot not in self._xe:
+                    self._xe[pci_slot] = XeSampler(pci_slot, card)
+                stats.update(self._xe[pci_slot].sample())
+        else:
+            stats.update(self._intel_gpu_top_stats(pci_slot))
         return stats
 
     @staticmethod

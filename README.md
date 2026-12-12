@@ -16,7 +16,7 @@ A lightweight bridge that runs directly on a Proxmox VE host and publishes node,
 | **Physical Disks** | Temperature (°C), SMART health, standby state, model, serial, size |
 | **ZFS Pools** | Used %, health state (ONLINE/DEGRADED/FAULTED) |
 | **Storage** (all `pvesm` types) | Status, total/used/available (GB), used % |
-| **GPUs** | NVIDIA: utilization %, memory-bandwidth %, encoder/decoder %, VRAM used/free/total (MB) + %, temperature (°C), power draw/limit (W) + %, fan %, GPU/memory clock (MHz), PCIe gen/width, performance state, compute process count and VRAM. AMD: utilization %, VRAM used/total (MB), VRAM %, temperature (°C), power (W), GPU/memory clock (MHz). Intel: utilization %, RC6 residency %, power (W), per-engine busy %, IMC read/write bandwidth, clock frequencies (requires `intel-gpu-tools`) |
+| **GPUs** | NVIDIA: utilization %, memory-bandwidth %, encoder/decoder %, VRAM used/free/total (MB) + %, temperature (°C), power draw/limit (W) + %, fan %, GPU/memory clock (MHz), PCIe gen/width, performance state, compute process count and VRAM. AMD: utilization %, VRAM used/total (MB), VRAM %, temperature (°C), power (W), GPU/memory clock (MHz). Intel: utilization %, RC6 residency %, power (W), per-engine busy %, IMC read/write bandwidth, clock frequencies (i915 driver: requires `intel-gpu-tools`; xe driver: read directly, kernel 6.15+, power covers the render block only) |
 | **Guest Filesystems** | Per-mount-point disk usage for VMs (via QEMU guest agent) and LXC containers: total/used/available (GB), used % |
 | **Pending Updates** | Available update count, security update count, reboot required (reads cached apt data — zero I/O, never runs apt) |
 
@@ -48,7 +48,7 @@ for normalization rather than being treated as a single-core container.
 - Python 3 (ships with Proxmox)
 - Network access from the Proxmox host to your MQTT broker
 - `smartmontools` (for disk health/temperature — `apt install smartmontools`)
-- Optional: `intel-gpu-tools` for Intel GPU utilization, power, and engine stats (`apt install intel-gpu-tools`)
+- Optional: `intel-gpu-tools` for utilization, power, and engine stats of Intel GPUs on the i915 driver (`apt install intel-gpu-tools`); not needed for the xe driver
 - Optional: `drivetemp` kernel module for HDD temps via hwmon (`modprobe drivetemp`)
 
 ### Quick Install
@@ -344,13 +344,13 @@ trusted clients and use TLS on untrusted networks.
 Idle detection lives entirely in Home Assistant, using bridge entities and
 native helpers (Settings > Devices & services > Helpers):
 
-| Threshold helper | Source | On (busy) when |
+| Helper | Source | On (busy) when |
 |---|---|---|
-| Steam Headless v2 106 streaming | `sensor.gpu_nvidia_rtx_a1000_encoder_usage` | above 0.5 % (Sunshine uses NVENC; a threshold of exactly 0 never clears) |
-| Steam Headless v2 106 CPU busy | `sensor.steam_headless_v2_106_cpu_usage` | above 30 % (idle is about 20 %) |
-| Steam Headless v2 106 downloading | `sensor.steam_headless_v2_106_network_in` | above 0.5 MB/s |
+| Steam 106 streaming (template sensor) | `sensor.steam_106_network_out` | above 0.1 MB/s (streaming sends 4-7 MB/s, idle 0.0) |
+| Steam 106 CPU busy | `sensor.steam_106_cpu_usage` | above 30 % (idle is about 20 %) |
+| Steam 106 downloading | `sensor.steam_106_network_in` | above 0.5 MB/s |
 
-A binary sensor group, **Steam Headless v2 106 busy**, is on when any of them
+A binary sensor group, **Steam 106 busy**, is on when any of them
 is on. `steam-headless-ha.yaml` turns the power switch off once that group
 has been `off` for 20 minutes, including when the container is started and
 never used (it re-checks every 5 minutes). Unknown or unavailable readings
@@ -452,7 +452,7 @@ All topics are published under `{topic_prefix}/{node}/`:
 | Disk temp shows unknown | The disk is in standby/sleep. This is intentional — querying SMART would spin it up. It will update when the disk wakes. |
 | No temperature sensors | Ensure `lm-sensors` / thermal zone modules are loaded. For disk temps, the `drivetemp` kernel module helps (`modprobe drivetemp`). |
 | No fan speed sensors | Not all hardware exposes fan data via hwmon. Check `ls /sys/class/hwmon/*/fan*_input`. |
-| Intel GPU only shows clocks | Install `intel-gpu-tools` (`apt install intel-gpu-tools`). The service must run as root (or with `CAP_PERFMON`) for `intel_gpu_top` to read perf counters. |
+| Intel GPU only shows clocks | i915 driver: install `intel-gpu-tools` (`apt install intel-gpu-tools`). xe driver: needs kernel 6.15+ (`ls /sys/bus/event_source/devices \| grep xe_`). Either way the service must run as root (or with `CAP_PERFMON`) to read perf counters. |
 | SMART health missing | Install `smartmontools` (`apt install smartmontools`). If running as the `proxmox-mqtt` user, ensure `smartctl` has the necessary permissions (e.g., setuid or `CAP_SYS_RAWIO` capability). |
 
 ## Uninstall

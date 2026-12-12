@@ -1,5 +1,5 @@
 # Paste into a new automation's YAML editor in Home Assistant.
-# Requires the "Steam Headless v2 106 busy" helpers described in README.md.
+# Requires the "Steam 106 busy" helpers described in README.md.
 #
 # A state trigger only fires on a *change* to "off". If the container is
 # started while the busy group is already off and nobody ever uses it, there
@@ -11,12 +11,12 @@ description: No streaming, low CPU, and no downloads for 20 minutes.
 mode: single
 triggers:
   - trigger: state
-    entity_id: binary_sensor.steam_headless_v2_106_busy
+    entity_id: binary_sensor.steam_106_busy
     to: "off"
     for:
       minutes: 20
   - trigger: state
-    entity_id: switch.steam_headless_v2_106_power
+    entity_id: switch.steam_106_power
     to: "on"
     for:
       minutes: 20
@@ -24,16 +24,16 @@ triggers:
     minutes: "/5"
 conditions:
   - condition: state
-    entity_id: switch.steam_headless_v2_106_power
+    entity_id: switch.steam_106_power
     state: "on"
     for:
       minutes: 20
   - condition: state
-    entity_id: binary_sensor.steam_headless_v2_106_busy
+    entity_id: binary_sensor.steam_106_busy
     state: "off"
     for:
       minutes: 20
 actions:
   - action: switch.turn_off
     target:
-      entity_id: switch.steam_headless_v2_106_power
+      entity_id: switch.steam_106_power

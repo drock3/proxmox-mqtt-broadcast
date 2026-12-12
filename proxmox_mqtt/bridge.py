@@ -566,7 +566,14 @@ class MQTTBridge:
                 gpu_st = f"{self.prefix}/{n}/gpu/{gpu_id}/state"
                 gpu_dev = self._device(f"gpu_{safe_id}", f"GPU {g['name']}", g["vendor"].upper())
                 uid_prefix = f"pve_{n}_gpu_{safe_id}"
-                for field, label, unit, icon in gpu_sensors.get(g["vendor"], []):
+                sensors = gpu_sensors.get(g["vendor"], [])
+                if g["driver"] == "xe":
+                    # RAPL's GPU domain leaves out the separate media block.
+                    sensors = [
+                        (f, "Render Power" if f == "power_w" else label, unit, icon)
+                        for f, label, unit, icon in sensors
+                    ] + [("engine_compute_pct", "Compute Engine", "%", "mdi:calculator-variant")]
+                for field, label, unit, icon in sensors:
                     self._sensor(
                         f"{uid_prefix}_{field}", label, gpu_st,
                         "{{ value_json." + field + " }}", gpu_dev,
